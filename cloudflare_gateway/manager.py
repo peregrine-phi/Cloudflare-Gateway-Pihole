@@ -13,10 +13,11 @@ from .api import (
     create_rule,
     delete_list,
     delete_rule,
+    get_rules,
     update_list,
     update_rule,
 )
-from .http_client import NotFoundException
+from .http_client import ConflictException, NotFoundException
 from .log import fatal, info, warn
 from .sources import AllowDomainConverter, BlockDomainConverter
 
@@ -124,27 +125,51 @@ class CloudflareManager:
 
     def _plan_precedences(self, has_allow: bool) -> dict[str, int]:
         """Compute unique, non-colliding precedences across the entire account."""
-        managed_names = self._managed_rule_names()
-        taken: set[int] = {
-            rule["precedence"]
+        block_dns_rule = self._find_exact_rule(self.block_rule_name)
+        block_sni_rule = (
+            self._find_exact_rule(self.block_sni_rule_name)
+            if config.ENABLE_SNI_FILTER
+            else None
+        )
+        allow_dns_rule = (
+            self._find_exact_rule(self.allow_rule_name)
+            or self._find_exact_rule(self.legacy_allow_rule_name)
+            if has_allow
+            else None
+        )
+        allow_sni_rule = (
+            self._find_exact_rule(self.allow_sni_rule_name)
+            if has_allow and config.ENABLE_SNI_FILTER
+            else None
+        )
+
+        # Preserve every live rule's current precedence in `all_live` except
+        # the exact rule being updated in place, preventing 409 conflicts even
+        # when Block and Allow or legacy rules swap/rename in the same run.
+        live_by_id = {
+            rule["id"]: rule["precedence"]
             for rule in self.cache.get("rules", [])
-            if rule.get("name") not in managed_names
+            if not rule.get("deleted_at")
             and isinstance(rule.get("precedence"), int)
+            and rule.get("id")
         }
 
-        block_dns_rule = self._find_exact_rule(self.block_rule_name)
-        block_sni_rule = self._find_exact_rule(self.block_sni_rule_name)
-        allow_dns_rule = self._find_exact_rule(self.allow_rule_name)
-        allow_sni_rule = self._find_exact_rule(self.allow_sni_rule_name)
-
+        assigned_targets: set[int] = set()
         plan: dict[str, int] = {}
         allow_ceiling = 0
 
+        def _taken_for(existing_rule: dict | None) -> set[int]:
+            own_id = existing_rule.get("id") if existing_rule else None
+            live_other = {
+                prec for rid, prec in live_by_id.items() if rid != own_id
+            }
+            return live_other | assigned_targets
+
         if has_allow:
             allow_dns_prec = _pick_precedence(
-                config.ALLOW_PRECEDENCE, allow_dns_rule, taken
+                config.ALLOW_PRECEDENCE, allow_dns_rule, _taken_for(allow_dns_rule)
             )
-            taken.add(allow_dns_prec)
+            assigned_targets.add(allow_dns_prec)
             plan[self.allow_rule_name] = allow_dns_prec
             allow_ceiling = allow_dns_prec
 
@@ -152,45 +177,115 @@ class CloudflareManager:
                 allow_sni_prec = _pick_precedence(
                     config.ALLOW_SNI_PRECEDENCE,
                     allow_sni_rule,
-                    taken,
+                    _taken_for(allow_sni_rule),
                 )
-                taken.add(allow_sni_prec)
+                assigned_targets.add(allow_sni_prec)
                 plan[self.allow_sni_rule_name] = allow_sni_prec
                 allow_ceiling = max(allow_ceiling, allow_sni_prec)
 
         block_dns_prec = _pick_precedence(
             config.BLOCK_PRECEDENCE,
             block_dns_rule,
-            taken,
+            _taken_for(block_dns_rule),
             strict_after=allow_ceiling if has_allow else None,
         )
-        taken.add(block_dns_prec)
+        assigned_targets.add(block_dns_prec)
         plan[self.block_rule_name] = block_dns_prec
 
         if config.ENABLE_SNI_FILTER:
             block_sni_prec = _pick_precedence(
                 config.BLOCK_SNI_PRECEDENCE,
                 block_sni_rule,
-                taken,
+                _taken_for(block_sni_rule),
                 strict_after=allow_ceiling if has_allow else None,
             )
-            taken.add(block_sni_prec)
+            assigned_targets.add(block_sni_prec)
             plan[self.block_sni_rule_name] = block_sni_prec
 
         return plan
 
-    def _rule_needs_update(self, existing_rule: dict, desired_payload: dict, list_ids: Sequence[str]) -> bool:
+    def _rule_needs_update(
+        self, existing_rule: dict, desired_payload: dict, list_ids: Sequence[str]
+    ) -> bool:
+        if existing_rule.get("name") != desired_payload["name"]:
+            return True
         if state.extract_list_ids(existing_rule) != set(list_ids):
             return True
-        if _traffic_signature(existing_rule.get("traffic")) != _traffic_signature(desired_payload["traffic"]):
+        if _traffic_signature(existing_rule.get("traffic")) != _traffic_signature(
+            desired_payload["traffic"]
+        ):
             return True
-        if (existing_rule.get("filters") or []) != (desired_payload.get("filters") or []):
+        if (existing_rule.get("filters") or []) != (
+            desired_payload.get("filters") or []
+        ):
             return True
         if existing_rule.get("action") != desired_payload["action"]:
             return True
         if existing_rule.get("precedence") != desired_payload["precedence"]:
             return True
         return existing_rule.get("enabled") is not True
+
+    def _resolve_conflict_precedence(
+        self,
+        rule_name: str,
+        rule_action: str,
+        conflicting_priority: int,
+        existing_id: str | None = None,
+    ) -> int:
+        """Refresh live rules on HTTP 409 and choose a verified free precedence."""
+        live_rules = get_rules("")
+        self.cache["rules"] = live_rules
+        taken = {
+            rule["precedence"]
+            for rule in live_rules
+            if not rule.get("deleted_at")
+            and rule.get("id") != existing_id
+            and isinstance(rule.get("precedence"), int)
+        }
+        # Never retry the exact precedence value that just returned 409.
+        taken.add(conflicting_priority)
+
+        strict_before: int | None = None
+        strict_after: int | None = None
+        if rule_action == "allow":
+            block_precs = [
+                rule["precedence"]
+                for rule in live_rules
+                if rule.get("name") in (self.block_rule_name, self.block_sni_rule_name)
+                and isinstance(rule.get("precedence"), int)
+            ]
+            if block_precs:
+                strict_before = min(block_precs)
+        else:
+            allow_precs = [
+                rule["precedence"]
+                for rule in live_rules
+                if rule.get("name")
+                in (self.allow_rule_name, self.allow_sni_rule_name, self.legacy_allow_rule_name)
+                and isinstance(rule.get("precedence"), int)
+            ]
+            if allow_precs:
+                strict_after = max(allow_precs)
+
+        return _pick_precedence(
+            conflicting_priority,
+            None,
+            taken,
+            strict_after=strict_after,
+            strict_before=strict_before,
+        )
+
+    def _find_target_rule(
+        self, rule_name: str, legacy_names: Sequence[str] = ()
+    ) -> dict | None:
+        found = self._find_exact_rule(rule_name)
+        if found is not None:
+            return found
+        for legacy_name in legacy_names:
+            found = self._find_exact_rule(legacy_name)
+            if found is not None:
+                return found
+        return None
 
     def _sync_rule(
         self,
@@ -200,33 +295,33 @@ class CloudflareManager:
         rule_priority: int,
         filters: Sequence[str] = ("dns",),
         traffic_field: str = "dns.domains",
+        legacy_names: Sequence[str] = (),
     ) -> None:
         if not list_ids:
             raise ValueError(f"Refusing to create/update rule {rule_name!r} without list IDs.")
 
-        current_rules = state.get_current_rules(self.cache, rule_name)
-        existing_rule = next(
-            (rule for rule in current_rules if rule["name"] == rule_name), None
-        )
-        desired_payload = build_rule_payload(
-            rule_name,
-            list_ids,
-            action=rule_action,
-            priority=rule_priority,
-            filters=filters,
-            traffic_field=traffic_field,
-            existing_rule=existing_rule,
-        )
-
-        if existing_rule:
-            if self._rule_needs_update(existing_rule, desired_payload, list_ids):
+        def _commit(priority: int) -> None:
+            existing_rule = self._find_target_rule(rule_name, legacy_names)
+            desired_payload = build_rule_payload(
+                rule_name,
+                list_ids,
+                action=rule_action,
+                priority=priority,
+                filters=filters,
+                traffic_field=traffic_field,
+                existing_rule=existing_rule,
+            )
+            if existing_rule:
+                if not self._rule_needs_update(existing_rule, desired_payload, list_ids):
+                    warn(f"[·] Skipping rule update (unchanged): {rule_name}")
+                    return
                 try:
                     updated = update_rule(
                         rule_name,
                         existing_rule["id"],
                         list_ids,
                         action=rule_action,
-                        priority=rule_priority,
+                        priority=priority,
                         filters=filters,
                         traffic_field=traffic_field,
                         existing_rule=existing_rule,
@@ -252,25 +347,39 @@ class CloudflareManager:
                         rule_name,
                         list_ids,
                         action=rule_action,
-                        priority=rule_priority,
+                        priority=priority,
                         filters=filters,
                         traffic_field=traffic_field,
                     )
                     info(f"[+] Recreated rule: {created['name']}")
                     self.cache["rules"].append(created)
             else:
-                warn(f"[·] Skipping rule update (unchanged): {rule_name}")
-        else:
-            created = create_rule(
+                created = create_rule(
+                    rule_name,
+                    list_ids,
+                    action=rule_action,
+                    priority=priority,
+                    filters=filters,
+                    traffic_field=traffic_field,
+                )
+                info(f"[+] Created rule: {created['name']}")
+                self.cache["rules"].append(created)
+
+        try:
+            _commit(rule_priority)
+        except ConflictException:
+            current_existing = self._find_target_rule(rule_name, legacy_names)
+            fallback_priority = self._resolve_conflict_precedence(
                 rule_name,
-                list_ids,
-                action=rule_action,
-                priority=rule_priority,
-                filters=filters,
-                traffic_field=traffic_field,
+                rule_action,
+                rule_priority,
+                existing_id=current_existing.get("id") if current_existing else None,
             )
-            info(f"[+] Created rule: {created['name']}")
-            self.cache["rules"].append(created)
+            warn(
+                f"[·] Precedence {rule_priority} conflicted for {rule_name} "
+                f"— retrying with free precedence {fallback_priority}"
+            )
+            _commit(fallback_priority)
 
         state.save_cache(self.cache)
 
@@ -347,6 +456,7 @@ class CloudflareManager:
             dns_prec,
             filters=("dns",),
             traffic_field=dns_traffic_field,
+            legacy_names=extra_cleanup_rules,
         )
 
         if config.ENABLE_SNI_FILTER:
@@ -482,56 +592,76 @@ class CloudflareManager:
         state.save_cache(self.cache)
         return new_list_ids
 
-    def _sync_lists_surgical(
+    def _reconcile_list_slots(
         self,
-        current_lists: list[dict],
-        to_add: set[str],
-        to_remove: set[str],
-        reverse_map: dict[str, str],
         list_name_prefix: str,
+        current_lists: list[dict],
+        current_map: dict[str, set[str]],
+        desired_map: dict[str, set[str]],
+        remaining_add: list[str],
     ) -> tuple[list[str], list[str]]:
+        """Apply compacted list diffs and return ``(active_list_ids, obsolete_list_ids)``."""
         capacity = config.GATEWAY_LIST_CAPACITY
-        list_removes: dict[str, set[str]] = {}
-        for domain in to_remove:
-            list_id = reverse_map.get(domain)
-            if list_id is not None:
-                list_removes.setdefault(list_id, set()).add(domain)
-
-        remaining_add = sorted(to_add)
-        new_list_ids: list[str] = []
-        obsolete_list_ids: list[str] = []
         used_indexes: set[int] = set()
-
         for lst in current_lists:
             idx = _extract_index(lst["name"])
             if idx is not None:
                 used_indexes.add(idx)
 
-            list_id = lst["id"]
-            removes = list_removes.get(list_id, set())
-            current_values = set(self.cache.get("mapping", {}).get(list_id, []))
-            chunk = current_values - removes
-
-            new_items: list[str] = []
+            chunk = desired_map[lst["id"]]
             if len(chunk) < capacity and remaining_add:
                 needed = capacity - len(chunk)
-                new_items = remaining_add[:needed]
+                added = remaining_add[:needed]
                 remaining_add = remaining_add[needed:]
-                chunk.update(new_items)
+                chunk.update(added)
 
-            if not chunk:
+        # Compact trailing partial lists into earlier under-full slots when everything
+        # already fits inside existing lists, eliminating fragmented partial lists.
+        if not remaining_add and len(current_lists) > 1:
+            ordered_ids = [lst["id"] for lst in current_lists]
+            left = 0
+            right = len(ordered_ids) - 1
+            while left < right:
+                while left < right and len(desired_map[ordered_ids[left]]) >= capacity:
+                    left += 1
+                while left < right and not desired_map[ordered_ids[right]]:
+                    right -= 1
+                if left >= right:
+                    break
+                left_set = desired_map[ordered_ids[left]]
+                right_set = desired_map[ordered_ids[right]]
+                need = capacity - len(left_set)
+                if need <= 0:
+                    left += 1
+                    continue
+                moved = sorted(right_set)[:need]
+                right_set.difference_update(moved)
+                left_set.update(moved)
+
+        new_list_ids: list[str] = []
+        obsolete_list_ids: list[str] = []
+
+        for lst in current_lists:
+            list_id = lst["id"]
+            current_values = current_map[list_id]
+            desired_chunk = desired_map[list_id]
+
+            if not desired_chunk:
                 obsolete_list_ids.append(list_id)
                 continue
 
-            if removes or new_items:
+            remove_items = current_values - desired_chunk
+            append_items = desired_chunk - current_values
+
+            if remove_items or append_items:
                 try:
-                    update_list(list_id, sorted(removes), new_items)
+                    update_list(list_id, sorted(remove_items), sorted(append_items))
                     info(
                         f"[~] Updated list: {lst['name']} "
-                        f"| Added {len(new_items)}, Removed {len(removes)} "
-                        f"| Total: {len(chunk)}"
+                        f"| Added {len(append_items)}, Removed {len(remove_items)} "
+                        f"| Total: {len(desired_chunk)}"
                     )
-                    self.cache["mapping"][list_id] = sorted(chunk)
+                    self.cache["mapping"][list_id] = sorted(desired_chunk)
                 except NotFoundException:
                     warn(
                         f"[·] List {lst['name']} ({list_id}) missing on Cloudflare "
@@ -541,16 +671,19 @@ class CloudflareManager:
                         item for item in self.cache["lists"] if item["id"] != list_id
                     ]
                     self.cache["mapping"].pop(list_id, None)
-                    created = create_list(lst["name"], sorted(chunk))
+                    created = create_list(lst["name"], sorted(desired_chunk))
                     info(
-                        f"[+] Recreated list: {created['name']} with {len(chunk)} domains"
+                        f"[+] Recreated list: {created['name']} "
+                        f"with {len(desired_chunk)} domains"
                     )
                     self.cache["lists"].append(created)
-                    self.cache["mapping"][created["id"]] = sorted(chunk)
+                    self.cache["mapping"][created["id"]] = sorted(desired_chunk)
                     list_id = created["id"]
                 state.save_cache(self.cache, changed_list=list_id)
             else:
-                warn(f"[·] Skipped (no changes): {lst['name']} | Total: {len(chunk)}")
+                warn(
+                    f"[·] Skipped (no changes): {lst['name']} | Total: {len(desired_chunk)}"
+                )
 
             new_list_ids.append(list_id)
 
@@ -567,101 +700,65 @@ class CloudflareManager:
 
         return new_list_ids, obsolete_list_ids
 
+    def _sync_lists_surgical(
+        self,
+        current_lists: list[dict],
+        to_add: set[str],
+        to_remove: set[str],
+        reverse_map: dict[str, str],
+        list_name_prefix: str,
+    ) -> tuple[list[str], list[str]]:
+        list_removes: dict[str, set[str]] = {}
+        for domain in to_remove:
+            list_id = reverse_map.get(domain)
+            if list_id is not None:
+                list_removes.setdefault(list_id, set()).add(domain)
+
+        current_map: dict[str, set[str]] = {}
+        desired_map: dict[str, set[str]] = {}
+        for lst in current_lists:
+            lid = lst["id"]
+            current_values = set(self.cache.get("mapping", {}).get(lid, []))
+            current_map[lid] = current_values
+            desired_map[lid] = current_values - list_removes.get(lid, set())
+
+        return self._reconcile_list_slots(
+            list_name_prefix,
+            current_lists,
+            current_map,
+            desired_map,
+            sorted(to_add),
+        )
+
     def _sync_lists_full(
         self,
         domains: Sequence[str],
         current_lists: list[dict],
         list_name_prefix: str,
     ) -> tuple[list[str], list[str]]:
-        capacity = config.GATEWAY_LIST_CAPACITY
         target_set = set(domains)
 
-        list_id_to_domains: dict[str, set[str]] = {}
+        current_map: dict[str, set[str]] = {}
         for lst in current_lists:
-            list_id_to_domains[lst["id"]] = set(
+            current_map[lst["id"]] = set(
                 state.get_list_items_cached(self.cache, lst["id"])
             )
 
-        # Deduplicate across existing lists in case stale/manual edits placed a domain twice.
-        seen_kept: set[str] = set()
+        desired_map: dict[str, set[str]] = {}
         remaining_candidates = set(target_set)
         for lst in current_lists:
-            existing = list_id_to_domains[lst["id"]] & remaining_candidates
-            seen_kept.update(existing)
-            remaining_candidates.difference_update(existing)
+            lid = lst["id"]
+            kept = current_map[lid] & remaining_candidates
+            desired_map[lid] = kept
+            remaining_candidates.difference_update(kept)
 
-        remaining_domains = sorted(target_set - seen_kept)
-        assigned_elsewhere: set[str] = set()
-        new_list_ids: list[str] = []
-        obsolete_list_ids: list[str] = []
-        used_indexes: set[int] = set()
-
-        for lst in current_lists:
-            idx = _extract_index(lst["name"])
-            if idx is not None:
-                used_indexes.add(idx)
-
-            list_id = lst["id"]
-            current_values = list_id_to_domains[list_id]
-            keep = (current_values & target_set) - assigned_elsewhere
-            assigned_elsewhere.update(keep)
-            remove_items = current_values - keep
-
-            chunk = set(keep)
-            new_items: list[str] = []
-            if len(chunk) < capacity and remaining_domains:
-                needed = capacity - len(chunk)
-                new_items = remaining_domains[:needed]
-                remaining_domains = remaining_domains[needed:]
-                chunk.update(new_items)
-
-            if not chunk:
-                obsolete_list_ids.append(list_id)
-                continue
-
-            if remove_items or new_items:
-                try:
-                    update_list(list_id, sorted(remove_items), new_items)
-                    info(
-                        f"[~] Updated list: {lst['name']} "
-                        f"| Added {len(new_items)}, Removed {len(remove_items)} "
-                        f"| Total: {len(chunk)}"
-                    )
-                    self.cache["mapping"][list_id] = sorted(chunk)
-                except NotFoundException:
-                    warn(
-                        f"[·] List {lst['name']} ({list_id}) missing on Cloudflare "
-                        "— evicting from cache and recreating"
-                    )
-                    self.cache["lists"] = [
-                        item for item in self.cache["lists"] if item["id"] != list_id
-                    ]
-                    self.cache["mapping"].pop(list_id, None)
-                    created = create_list(lst["name"], sorted(chunk))
-                    info(
-                        f"[+] Recreated list: {created['name']} with {len(chunk)} domains"
-                    )
-                    self.cache["lists"].append(created)
-                    self.cache["mapping"][created["id"]] = sorted(chunk)
-                    list_id = created["id"]
-                state.save_cache(self.cache, changed_list=list_id)
-            else:
-                warn(f"[·] Skipped (no changes): {lst['name']} | Total: {len(chunk)}")
-
-            new_list_ids.append(list_id)
-
-        while remaining_domains:
-            new_items = remaining_domains[:capacity]
-            remaining_domains = remaining_domains[capacity:]
-            list_name = self._next_available_list_name(list_name_prefix, used_indexes)
-            created = create_list(list_name, new_items)
-            info(f"[+] Created list: {created['name']} with {len(new_items)} domains")
-            self.cache["lists"].append(created)
-            self.cache["mapping"][created["id"]] = list(new_items)
-            state.save_cache(self.cache, changed_list=created["id"])
-            new_list_ids.append(created["id"])
-
-        return new_list_ids, obsolete_list_ids
+        return self._reconcile_list_slots(
+            list_name_prefix,
+            current_lists,
+            current_map,
+            desired_map,
+            sorted(remaining_candidates),
+        )
 
     def _check_limits(
         self,

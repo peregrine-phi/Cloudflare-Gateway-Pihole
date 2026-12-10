@@ -42,6 +42,7 @@ class TestHttpClientAndApi(unittest.TestCase):
             (403, http_client.AuthException),
             (400, http_client.BadRequestException),
             (404, http_client.NotFoundException),
+            (409, http_client.ConflictException),
         ):
             call_count = 0
 

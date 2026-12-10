@@ -56,6 +56,10 @@ class AuthException(NonRetryableHTTPException):
     """Raised on HTTP 401 or 403."""
 
 
+class ConflictException(NonRetryableHTTPException):
+    """Raised on HTTP 409."""
+
+
 class RateLimitException(HTTPException):
     """Raised on HTTP 429."""
 
@@ -371,6 +375,17 @@ def cloudflare_gateway_request(
                 url=url,
                 status_code=response.status_code,
                 reason=response.reason or "Unauthorized",
+                headers=resp_headers,
+                body=response.text,
+            )
+        if response.status_code == 409:
+            warn(error_message)
+            raise ConflictException(
+                error_message,
+                method=method,
+                url=url,
+                status_code=409,
+                reason=response.reason or "Conflict",
                 headers=resp_headers,
                 body=response.text,
             )
