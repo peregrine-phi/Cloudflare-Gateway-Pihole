@@ -13,9 +13,11 @@ concurrency:
 jobs:
   run:
     name: Cloudflare Gateway
-    permissions: write-all
+    permissions:
+      contents: read
+      actions: write
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
@@ -25,26 +27,32 @@ jobs:
       DYNAMIC_BLACKLIST: ${{ vars.DYNAMIC_BLACKLIST }}
       DYNAMIC_WHITELIST: ${{ vars.DYNAMIC_WHITELIST }}
       ENABLE_SNI_FILTER: ${{ vars.ENABLE_SNI_FILTER }}
+      ALLOW_MATCH_MODE: ${{ vars.ALLOW_MATCH_MODE }}
+      MAX_GATEWAY_DOMAINS: ${{ vars.MAX_GATEWAY_DOMAINS }}
+      MAX_GATEWAY_LISTS: ${{ vars.MAX_GATEWAY_LISTS }}
+      GATEWAY_LIST_CAPACITY: ${{ vars.GATEWAY_LIST_CAPACITY }}
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@main
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          
+
       - name: Install Python
-        uses: actions/setup-python@main
+        uses: actions/setup-python@v5
         with:
-          python-version: 3.11
-        
+          python-version: "3.12"
+
       - name: Cache Data
         id: cache-cloudflare
-        uses: actions/cache@main
+        uses: actions/cache@v4
         with:
-          path: cloudflare_cache.json
+          path: |
+            cloudflare_cache/
+            cloudflare_cache.json
           key: ${{ runner.os }}-cloudflare-cache-${{ github.run_id }}
           restore-keys: |
             ${{ runner.os }}-cloudflare-cache-
-      
-      - name: Cloudflare Gateway Zero Trust 
-        run: python -m src run
+
+      - name: Cloudflare Gateway Zero Trust
+        run: python -m cloudflare_gateway run
