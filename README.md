@@ -21,9 +21,9 @@
 
 * You must delete the lists of other scripts.
 
-* Cloudflare Gateway's free plan allows **300 lists × 1,000 entries** (about **300k domains**). The official account-limits page may still list 100 lists — verify against your account. The script validates `MAX_GATEWAY_DOMAINS` and `MAX_GATEWAY_LISTS` (default 300) before uploading and stops if they are exceeded. The Allow rule uses its own list(s) and counts toward the same quota.
-
-* Optional: set `ENABLE_SNI_FILTER=true` (Actions variable or env) to also create an SNI-based block rule that resists DNS bypass. It requires Cloudflare Gateway proxy for TCP and devices connected through WARP.
+* Cloudflare Gateway's free plan commonly allows up to **300 lists × 1,000 entries** (about **300k domains**; the official account-limits docs list 100 on older pages — verify against your account and adjust `MAX_GATEWAY_LISTS` / `MAX_GATEWAY_DOMAINS` if needed). The script counts Block + Allow + any existing non-managed lists in your account before uploading and stops if limits are exceeded.
+* The Allow rule uses exact hostname matching (`dns.fqdn in $<LIST>`) by default (`ALLOW_MATCH_MODE=fqdn`), or domain + subdomain matching when `ALLOW_MATCH_MODE=domains`.
+* Optional: set `ENABLE_SNI_FILTER=true` (Actions variable or env) to also create L4 SNI Block + Allow rules (`filters: ["l4"]`, `net.sni.domains` / `net.sni.host`). Requires the Cloudflare WARP client with Gateway TCP proxy enabled (note: standard ECH / fallback TCP/UDP 53 considerations apply).
 
 * To add a separate white list inviting visit [Cloudflare-Gateway-Allow](https://github.com/luxysiv/Cloudflare-Gateway-Allow)
 
@@ -78,10 +78,8 @@ Adguard = https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt
 ---
 1. Fork this repository to your account.
 2. Grab your **Cloudflare Account ID** (found after `https://dash.cloudflare.com/`) from ➞ https://dash.cloudflare.com/?to=/:account/workers.
-3. Create your **API Token** from ➞ https://dash.cloudflare.com/profile/api-tokens with 3 permissions:
+3. Create your **API Token** from ➞ https://dash.cloudflare.com/profile/api-tokens with 1 permission:
    1. `Account.Zero Trust : Edit`
-   2. `Account.Account Firewall Access Rules : Edit`
-   3. `Account.Access: Apps and Policies : Edit`
 
 4. Add **Repository Secrets** to your forked repository:
 `➞ https://github.com/<username>/<forked-repository>/settings/secrets/actions`
@@ -111,9 +109,10 @@ git clone https://github.com/<username>/<repo-name>.git
 cd <repo-name>
 ```
 
-3. Edit the `.env` file (required):
+3. Copy `.env.example` to `.env` and fill in your credentials (required for local runs):
 
 ```sh
+cp .env.example .env
 nano .env
 ```
 
@@ -122,13 +121,15 @@ After editing, press `CTRL + X`, then `Y`, and `ENTER` to save the file.
 4. Run the command to upload (update) your DNS list:
 
 ```sh
-python -m src run
+python -m cloudflare_gateway run
 ```
+
+> Legacy `python -m src run` / `python -m src leave` commands are also retained as a compatibility wrapper.
 
 5. Run the command to delete your DNS list:
 
 ```sh
-python -m src leave 
+python -m cloudflare_gateway leave
 ```
 
 #### Method 2:
@@ -137,7 +138,7 @@ python -m src leave
 
 2. Unzip the downloaded file.
 
-3. Edit the values in `.env` and `adlist.ini` etc...
+3. Copy `.env.example` to `.env`, then edit the values in `.env` and `adlist.ini` etc...
 
 4. Open Termux and enter the following commands to set up Python and necessary tools:
 
@@ -158,12 +159,12 @@ cd storage/downloads/Cloudflare-Gateway-Pihole-main
 7. Run the command to upload (update) your DNS list:
 
 ```sh
-python -m src run
+python -m cloudflare_gateway run
 ```
 8. Run the command to delete your DNS list:
 
 ```sh
-python -m src leave
+python -m cloudflare_gateway leave
 ```
 
 
@@ -171,15 +172,16 @@ If you encounter issues during setup, you can refer to [termux-change-repo](http
 
 ### Note
 ---
-* The **limit** of `Cloudflare Gateway Zero Trust` on the free plan is **300 lists × 1,000 entries** (about **300k domains**). The script validates both `MAX_GATEWAY_DOMAINS` and `MAX_GATEWAY_LISTS` (default 300) before uploading and stops if they are exceeded.
+* The **limit** of `Cloudflare Gateway Zero Trust` on the free plan commonly reaches **300 lists × 1,000 entries** (about **300k domains**; older Cloudflare docs mention 100 — verify against your account). The script validates `MAX_GATEWAY_DOMAINS` (default `300000`), `MAX_GATEWAY_LISTS` (default `300`), and `GATEWAY_LIST_CAPACITY` (default `1000`) including Block, Allow, and other account lists before uploading.
+* Set `ALLOW_MATCH_MODE=domains` if you want Allow rules to match subdomains as well (`any(dns.domains[*] in $LIST)`); the default `fqdn` matches exact hostnames only (`dns.fqdn in $LIST`).
 
 * If you have uploaded lists using another script, you should delete them using the delete feature of the uploaded script or delete them manually.
 
-* I have updated the feature to delete lists when you no longer need to use the script. Go to [main.yml](.github/workflows/main.yml) as follows:
+* I have updated the feature to delete lists when you no longer want to use the script. Go to [main.yml](.github/workflows/main.yml) as follows:
 
 ```yml
-      - name: Cloudflare Gateway Zero Trust 
-        run: python -m src leave
+      - name: Cloudflare Gateway Zero Trust
+        run: python -m cloudflare_gateway leave
 ```
 
 Note from [@minlaxz](https://github.com/minlaxz):

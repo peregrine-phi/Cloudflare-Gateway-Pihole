@@ -1,2 +1,10 @@
 __pycache__/
-material
+*.py[cod]
+cloudflare_cache/
+cloudflare_cache.json
+.env
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/

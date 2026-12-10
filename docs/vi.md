@@ -68,12 +68,10 @@ Thêm `Variables Secrets` vào
 
 * `CF_IDENTIFIER` được lấy từ tài khoản CF của bạn (dãy ký tự ngay sau `https://dash.cloudflare.com/`: **https://dash.cloudflare.com/?to=/:account/workers**
 
-* `CF_API_TOKEN` lấy từ : **https://dash.cloudflare.com/profile/api-tokens** với `3 permissions`
+* `CF_API_TOKEN` lấy từ : **https://dash.cloudflare.com/profile/api-tokens** với quyền:
    1. `Account.Zero Trust : Edit` 
-   2. `Account.Account Firewall Access Rules : Edit`
-   3. `Account.Access: Apps and Policies : Edit`
 
-hoặc có thể thêm vào **[.env](../.env)** ( **không khuyến khích** )
+hoặc có thể sao chép **[.env.example](../.env.example)** thành `.env` ( **không khuyến khích** cho public repo )
 
 `Secret Github Action` giống như sau:
 ![1000015672](https://github.com/luxysiv/Cloudflare-Gateway-Pihole/assets/46205571/6bd7f41d-0ca5-4944-95d3-d41dfd913c60)
@@ -83,15 +81,16 @@ Tạo `CF_API_TOKEN` giống như sau:
 
 ### Chú ý  
 ---
-* `Giới hạn` của `Cloudflare Gateway Zero Trust` (gói miễn phí) là **300 danh sách × 1.000 mục**, tức khoảng **300k tên miền**. Script sẽ kiểm tra `MAX_GATEWAY_DOMAINS` và `MAX_GATEWAY_LISTS` (mặc định 300) trước khi tải lên và dừng nếu vượt quá.
+* `Giới hạn` của `Cloudflare Gateway Zero Trust` (gói miễn phí) thường đạt tới **300 danh sách × 1.000 mục**, tức khoảng **300k tên miền** (tài liệu chính thức cũ có thể ghi 100 danh sách — hãy kiểm tra trực tiếp trên tài khoản của bạn). Script sẽ kiểm tra `MAX_GATEWAY_DOMAINS`, `MAX_GATEWAY_LISTS` (mặc định 300) và `GATEWAY_LIST_CAPACITY` (mặc định 1000) bao gồm Block, Allow và các danh sách khác trong tài khoản trước khi tải lên.
+* Quy tắc Allow mặc định khớp chính xác hostname (`ALLOW_MATCH_MODE=fqdn`); đặt `ALLOW_MATCH_MODE=domains` nếu muốn Allow khớp cả tên miền con.
 
 * Các bạn đã tải các danh sách bộ lọc bằng script khác thì nên xoá đi bằng tính năng xoá của script đã up hoặc xoá tay
 
 * Mình đã update thêm tính năng xoá danh sách khi các bạn không muốn sử dụng script nữa. Vào **[main.yml](../.github/workflows/main.yml)** để như sau:
 
 ```yml
-      - name: Cloudflare Gateway Zero Trust 
-        run: python -m src leave
+      - name: Cloudflare Gateway Zero Trust
+        run: python -m cloudflare_gateway leave
 ```
 
 * Hỗ trợ **[dynamic_blacklist.txt](../lists/dynamic_blacklist.txt)** và **[dynamic_whitelist.txt](../lists/dynamic_whitelist.txt)** để các bạn tự `chặn` hoặc `bỏ chặn` tên miền theo ý thích
