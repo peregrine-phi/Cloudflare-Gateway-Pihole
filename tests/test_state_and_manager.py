@@ -11,7 +11,11 @@ from unittest import mock
 
 from cloudflare_gateway import config, http_client, state
 from cloudflare_gateway.api import format_traffic_expression
-from cloudflare_gateway.http_client import BadRequestException, NotFoundException
+from cloudflare_gateway.http_client import (
+    BadRequestException,
+    ConflictException,
+    NotFoundException,
+)
 from cloudflare_gateway.manager import CloudflareManager
 
 
@@ -107,8 +111,8 @@ class FakeCloudflareAccount:
                 raise BadRequestException("empty traffic expression", status_code=400)
             prec = payload["precedence"]
             if any(r["precedence"] == prec for r in self.rules.values()):
-                raise BadRequestException(
-                    f"precedence {prec} already in use", status_code=400
+                raise ConflictException(
+                    f"precedence {prec} already in use", status_code=409
                 )
             rid = self._next_id("22222222")
             obj = dict(payload)
@@ -124,8 +128,8 @@ class FakeCloudflareAccount:
                 raise BadRequestException("empty traffic expression", status_code=400)
             prec = payload["precedence"]
             if any(r["id"] != rid and r["precedence"] == prec for r in self.rules.values()):
-                raise BadRequestException(
-                    f"precedence {prec} already in use", status_code=400
+                raise ConflictException(
+                    f"precedence {prec} already in use", status_code=409
                 )
             obj = dict(payload)
             obj["id"] = rid
@@ -603,6 +607,279 @@ class TestStateAndManager(unittest.TestCase):
                 self.assertNotIn(lid, cache["mapping"])
                 self.assertFalse(state.is_sync_complete(cache, "[AdBlock-DNS-Filters]"))
                 self.assertEqual(state.get_cached_reverse_mapping(cache, "[AdBlock-DNS-Filters]"), {})
+
+    def test_legacy_allow_rule_migrates_in_place_without_409(self) -> None:
+        fake = FakeCloudflareAccount()
+        blk_id = "11111111-0001-aaaa-bbbb"
+        allow_id = "11111111-0002-aaaa-bbbb"
+        fake.lists[blk_id] = {
+            "id": blk_id,
+            "name": "[AdBlock-DNS-Filters] - 001",
+            "type": "DOMAIN",
+            "count": 1,
+        }
+        fake.list_items[blk_id] = ["old-b.test"]
+        fake.lists[allow_id] = {
+            "id": allow_id,
+            "name": "[AdAllow-DNS-Filters] - 001",
+            "type": "DOMAIN",
+            "count": 1,
+        }
+        fake.list_items[allow_id] = ["old-a.test"]
+
+        fake.rules["r-block"] = {
+            "id": "r-block",
+            "name": "[AdBlock-DNS-Filters] Block Ads",
+            "action": "block",
+            "precedence": 1000,
+            "traffic": f"any(dns.domains[*] in ${blk_id})",
+            "filters": ["dns"],
+            "enabled": True,
+        }
+        fake.rules["legacy-allow"] = {
+            "id": "legacy-allow",
+            "name": "[AdBlock-DNS-Filters] Allow",
+            "action": "allow",
+            "precedence": 900,
+            "traffic": f"any(dns.domains[*] in ${allow_id})",
+            "filters": ["dns"],
+            "enabled": True,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cloudflare_cache"
+            with (
+                mock.patch.multiple(
+                    config,
+                    CF_API_TOKEN="tok",
+                    CF_IDENTIFIER="acc",
+                    CACHE_DIR=cache_dir,
+                    CACHE_INDEX_FILE=cache_dir / "index.json",
+                    CACHE_LISTS_DIR=cache_dir / "lists",
+                    CACHE_DESIRED_DIR=cache_dir / "desired",
+                    LEGACY_CACHE_FILE=root / "legacy.json",
+                    GATEWAY_LIST_CAPACITY=10,
+                    MAX_GATEWAY_LISTS=6,
+                    MAX_GATEWAY_DOMAINS=40,
+                    ENABLE_SNI_FILTER=False,
+                    ALLOW_MATCH_MODE="domains",
+                ),
+                mock.patch(
+                    "cloudflare_gateway.api.cloudflare_gateway_request",
+                    side_effect=fake.request,
+                ),
+                mock.patch(
+                    "cloudflare_gateway.manager.BlockDomainConverter.process_urls",
+                    return_value=["b1.test", "b2.test"],
+                ),
+                mock.patch(
+                    "cloudflare_gateway.manager.AllowDomainConverter.process_urls",
+                    return_value=["a1.test", "a2.test"],
+                ),
+            ):
+                CloudflareManager(state.load_cache()).update_resources()
+
+        rules_by_name = {r["name"]: r for r in fake.rules.values()}
+        self.assertIn("[AdAllow-DNS-Filters] Allow", rules_by_name)
+        self.assertNotIn("[AdBlock-DNS-Filters] Allow", rules_by_name)
+        self.assertEqual(len(fake.rules), 2)
+        self.assertEqual(rules_by_name["[AdAllow-DNS-Filters] Allow"]["id"], "legacy-allow")
+        self.assertEqual(rules_by_name["[AdAllow-DNS-Filters] Allow"]["precedence"], 900)
+        self.assertEqual(rules_by_name["[AdBlock-DNS-Filters] Block Ads"]["precedence"], 1000)
+
+    def test_fragmented_lists_compact_in_full_and_surgical_sync(self) -> None:
+        fake = FakeCloudflareAccount()
+        b1, b2, b3 = (
+            "11111111-1001-aaaa-bbbb",
+            "11111111-1002-aaaa-bbbb",
+            "11111111-1003-aaaa-bbbb",
+        )
+        a1, a2 = "11111111-2001-aaaa-bbbb", "11111111-2002-aaaa-bbbb"
+        fake.lists[b1] = {"id": b1, "name": "[AdBlock-DNS-Filters] - 001", "type": "DOMAIN", "count": 3}
+        fake.list_items[b1] = ["b1.test", "b2.test", "b3.test"]
+        fake.lists[b2] = {"id": b2, "name": "[AdBlock-DNS-Filters] - 002", "type": "DOMAIN", "count": 3}
+        fake.list_items[b2] = ["b4.test", "b5.test", "b6.test"]
+        fake.lists[b3] = {"id": b3, "name": "[AdBlock-DNS-Filters] - 003", "type": "DOMAIN", "count": 3}
+        fake.list_items[b3] = ["b7.test", "b8.test", "b9.test"]
+        fake.lists[a1] = {"id": a1, "name": "[AdAllow-DNS-Filters] - 001", "type": "DOMAIN", "count": 2}
+        fake.list_items[a1] = ["a1.test", "a2.test"]
+        fake.lists[a2] = {"id": a2, "name": "[AdAllow-DNS-Filters] - 002", "type": "DOMAIN", "count": 1}
+        fake.list_items[a2] = ["a3.test"]
+
+        fake.rules["r-block"] = {
+            "id": "r-block",
+            "name": "[AdBlock-DNS-Filters] Block Ads",
+            "action": "block",
+            "precedence": 1000,
+            "traffic": f"any(dns.domains[*] in ${b1}) or any(dns.domains[*] in ${b2}) or any(dns.domains[*] in ${b3})",
+            "filters": ["dns"],
+            "enabled": True,
+        }
+        fake.rules["r-allow"] = {
+            "id": "r-allow",
+            "name": "[AdAllow-DNS-Filters] Allow",
+            "action": "allow",
+            "precedence": 900,
+            "traffic": f"any(dns.domains[*] in ${a1}) or any(dns.domains[*] in ${a2})",
+            "filters": ["dns"],
+            "enabled": True,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cloudflare_cache"
+            with (
+                mock.patch.multiple(
+                    config,
+                    CF_API_TOKEN="tok",
+                    CF_IDENTIFIER="acc",
+                    CACHE_DIR=cache_dir,
+                    CACHE_INDEX_FILE=cache_dir / "index.json",
+                    CACHE_LISTS_DIR=cache_dir / "lists",
+                    CACHE_DESIRED_DIR=cache_dir / "desired",
+                    LEGACY_CACHE_FILE=root / "legacy.json",
+                    GATEWAY_LIST_CAPACITY=3,
+                    MAX_GATEWAY_LISTS=6,
+                    MAX_GATEWAY_DOMAINS=18,
+                    ENABLE_SNI_FILTER=False,
+                    ALLOW_MATCH_MODE="domains",
+                ),
+                mock.patch(
+                    "cloudflare_gateway.api.cloudflare_gateway_request",
+                    side_effect=fake.request,
+                ),
+            ):
+                # 1) Cold start (full sync): Allow [a1+a2] + [a3] compacts into single slot a1; a2 is deleted.
+                with (
+                    mock.patch(
+                        "cloudflare_gateway.manager.BlockDomainConverter.process_urls",
+                        return_value=[f"b{i}.test" for i in range(1, 10)],
+                    ),
+                    mock.patch(
+                        "cloudflare_gateway.manager.AllowDomainConverter.process_urls",
+                        return_value=["a1.test", "a2.test", "a3.test"],
+                    ),
+                ):
+                    CloudflareManager(state.load_cache()).update_resources()
+
+                allow_lists = [
+                    lst
+                    for lst in fake.lists.values()
+                    if lst["name"].startswith("[AdAllow-DNS-Filters]")
+                ]
+                self.assertEqual(len(allow_lists), 1)
+                self.assertEqual(set(fake.list_items[allow_lists[0]["id"]]), {"a1.test", "a2.test", "a3.test"})
+                self.assertNotIn(a2, fake.lists)
+
+                # 2) Warm cache (surgical sync): shrink 9 block domains across 3 lists down to 4 -> compacts to 2 lists.
+                with (
+                    mock.patch(
+                        "cloudflare_gateway.manager.BlockDomainConverter.process_urls",
+                        return_value=["b3.test", "b6.test", "b8.test", "b9.test"],
+                    ),
+                    mock.patch(
+                        "cloudflare_gateway.manager.AllowDomainConverter.process_urls",
+                        return_value=["a1.test", "a2.test", "a3.test"],
+                    ),
+                ):
+                    CloudflareManager(state.load_cache()).update_resources()
+
+                block_lists = sorted(
+                    (
+                        lst
+                        for lst in fake.lists.values()
+                        if lst["name"].startswith("[AdBlock-DNS-Filters]")
+                    ),
+                    key=lambda lst: lst["name"],
+                )
+                self.assertEqual(len(block_lists), 2)
+                self.assertEqual(len(fake.list_items[block_lists[0]["id"]]), 3)
+                self.assertEqual(len(fake.list_items[block_lists[1]["id"]]), 1)
+                self.assertNotIn(b3, fake.lists)
+                self.assertNotIn(b3, fake.rules["r-block"]["traffic"])
+
+    def test_conflict_409_refreshes_rules_and_retries_on_free_precedence(self) -> None:
+        fake = FakeCloudflareAccount()
+        b1 = "11111111-3001-aaaa-bbbb"
+        ext1 = "11111111-3999-aaaa-bbbb"
+        fake.lists[b1] = {"id": b1, "name": "[AdBlock-DNS-Filters] - 001", "type": "DOMAIN", "count": 1}
+        fake.list_items[b1] = ["b1.test"]
+        fake.lists[ext1] = {"id": ext1, "name": "Manual List", "type": "DOMAIN", "count": 1}
+        fake.list_items[ext1] = ["ext.test"]
+
+        fake.rules["r-block"] = {
+            "id": "r-block",
+            "name": "[AdBlock-DNS-Filters] Block Ads",
+            "action": "block",
+            "precedence": 1000,
+            "traffic": f"any(dns.domains[*] in ${b1})",
+            "filters": ["dns"],
+            "enabled": True,
+        }
+        # Hidden rule occupying precedence 900 that the first GET /rules snapshot omits, forcing 409 on POST.
+        fake.rules["ext-hidden"] = {
+            "id": "ext-hidden",
+            "name": "External Hidden Rule",
+            "action": "allow",
+            "precedence": 900,
+            "traffic": f"dns.fqdn in ${ext1}",
+            "filters": ["dns"],
+            "enabled": True,
+        }
+
+        get_rules_calls = 0
+
+        def stale_then_live_request(method: str, endpoint: str, body=None, timeout=20):
+            nonlocal get_rules_calls
+            if method == "GET" and endpoint == "/rules":
+                get_rules_calls += 1
+                status, data = fake.request(method, endpoint, body=body, timeout=timeout)
+                if get_rules_calls == 1:
+                    data["result"] = [r for r in data["result"] if r["id"] != "ext-hidden"]
+                return status, data
+            return fake.request(method, endpoint, body=body, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_dir = root / "cloudflare_cache"
+            with (
+                mock.patch.multiple(
+                    config,
+                    CF_API_TOKEN="tok",
+                    CF_IDENTIFIER="acc",
+                    CACHE_DIR=cache_dir,
+                    CACHE_INDEX_FILE=cache_dir / "index.json",
+                    CACHE_LISTS_DIR=cache_dir / "lists",
+                    CACHE_DESIRED_DIR=cache_dir / "desired",
+                    LEGACY_CACHE_FILE=root / "legacy.json",
+                    GATEWAY_LIST_CAPACITY=10,
+                    MAX_GATEWAY_LISTS=6,
+                    MAX_GATEWAY_DOMAINS=40,
+                    ENABLE_SNI_FILTER=False,
+                    ALLOW_MATCH_MODE="domains",
+                ),
+                mock.patch(
+                    "cloudflare_gateway.api.cloudflare_gateway_request",
+                    side_effect=stale_then_live_request,
+                ),
+                mock.patch(
+                    "cloudflare_gateway.manager.BlockDomainConverter.process_urls",
+                    return_value=["b1.test"],
+                ),
+                mock.patch(
+                    "cloudflare_gateway.manager.AllowDomainConverter.process_urls",
+                    return_value=["a1.test"],
+                ),
+            ):
+                CloudflareManager(state.load_cache()).update_resources()
+
+        rules_by_name = {r["name"]: r for r in fake.rules.values()}
+        self.assertIn("[AdAllow-DNS-Filters] Allow", rules_by_name)
+        self.assertNotEqual(rules_by_name["[AdAllow-DNS-Filters] Allow"]["precedence"], 900)
+        self.assertEqual(rules_by_name["External Hidden Rule"]["precedence"], 900)
+        self.assertGreater(get_rules_calls, 1)
+        self.assertGreaterEqual(fake.calls.count(("POST", "/rules")), 2)
 
 
 if __name__ == "__main__":
